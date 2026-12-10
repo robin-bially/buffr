@@ -198,6 +198,9 @@ type wsReplayer struct {
 	cursor   map[string]int // live host\x00path -> next index within its candidate set
 }
 
+// WSReplayer serves recorded WebSocket sessions; see NewWSReplayer.
+type WSReplayer = wsReplayer
+
 // NewWSReplayer takes ownership of every WebSocket session in the cassette.
 func NewWSReplayer(c *cassette.Cassette) *wsReplayer {
 	r := &wsReplayer{cursor: map[string]int{}}

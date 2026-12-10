@@ -137,6 +137,7 @@ BUFFR_PROXY: |
 - **`bypass`** — hosts (and subdomains) tunneled straight through, no TLS interception or recording, for infra/local services. The client's `NO_PROXY` is honored too.
 - **Unlisted hosts** fall back to `'*'`, or — if absent — record to `<data>/<host>.json`. Unlisted is *not* the same as bypassed.
 - Matching keys on **method + host + path + query + (normalized) body**, so a shared cassette never cross-matches between hosts.
+- Hosts that name the same cassette file share one loaded copy, one match index per distinct set of `match.ignore` rules, and one writer, so a large cassette is indexed once and recordings from different hosts never overwrite each other.
 
 | Env | Default | Purpose |
 |-----|---------|---------|

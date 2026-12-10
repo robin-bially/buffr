@@ -23,6 +23,7 @@ package forward
 
 import (
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -63,8 +64,26 @@ type Forward struct {
 	cfg       Config
 	tlsConfig *tls.Config
 
-	mu       sync.Mutex
-	handlers map[string]http.Handler // key: scheme + "://" + host
+	mu        sync.Mutex
+	handlers  map[string]http.Handler // key: scheme + "://" + host
+	cassettes map[string]*cassetteState
+}
+
+// cassetteState is what hosts share when their config names the same cassette
+// file: one loaded snapshot, one writer, and one match index per distinct set
+// of ignore rules. Building these per host would index a large cassette once
+// per host, and several writers on one path would each flush only their own
+// snapshot, losing what the others recorded.
+type cassetteState struct {
+	snapshot *cassette.Cassette
+	rec      *proxy.Recorder // record + auto; the only writer of the file
+	views    map[string]*matchView
+}
+
+// matchView is the replay side of a cassette under one set of ignore rules.
+type matchView struct {
+	m   *matcher.Matcher
+	rep *proxy.WSReplayer
 }
 
 // New returns a Forward ready to serve. The mode defaults to "auto".
@@ -76,6 +95,7 @@ func New(cfg Config) *Forward {
 		cfg:       cfg,
 		tlsConfig: cfg.CA.TLSConfig(),
 		handlers:  map[string]http.Handler{},
+		cassettes: map[string]*cassetteState{},
 	}
 }
 
@@ -180,41 +200,93 @@ func (f *Forward) hostHandler(scheme, host, egress string) http.Handler {
 	hc := f.resolveHost(host)
 	target := &url.URL{Scheme: scheme, Host: egress}
 
+	cs := f.cassetteState(host, hc.Cassette)
 	var h http.Handler
 	switch f.cfg.Mode {
 	case "record":
-		rec := proxy.NewRecorder(hc.Cassette, hc.Rules...)
+		rec := cs.rec.WithRules(hc.Rules...)
 		h = proxy.RouteUpgrade(
 			proxy.RecordWSHandler(target, rec),
 			proxy.RecordHandler(target, rec),
 		)
 	case "replay":
-		c, err := cassette.Load(hc.Cassette)
-		if err != nil {
-			// No cassette (or unreadable) in strict replay → every request will
-			// miss with a loud 599. Log once so the cause is visible.
-			slog.Warn("replay: cassette unavailable, all requests to host will miss",
-				"host", host, "cassette", hc.Cassette, "err", err)
-			c = &cassette.Cassette{Version: cassette.CurrentVersion}
-		}
-		m := matcher.New(c, matcher.JSONBodyNormalizer, hc.Rules...)
-		rep := proxy.NewWSReplayer(c)
+		v := cs.view(hc.Rules)
 		h = proxy.RouteUpgrade(
-			proxy.ReplayWSHandler(rep),
-			proxy.ReplayHandler(m),
+			proxy.ReplayWSHandler(v.rep),
+			proxy.ReplayHandler(v.m),
 		)
 	default: // auto
-		rec, existing := proxy.NewAutoRecorder(hc.Cassette, hc.Rules...)
-		m := matcher.New(existing, matcher.JSONBodyNormalizer, hc.Rules...)
-		rep := proxy.NewWSReplayer(existing)
+		v := cs.view(hc.Rules)
 		h = proxy.RouteUpgrade(
-			proxy.AutoWSHandler(target, rec, rep),
-			proxy.AutoHandler(target, rec, m),
+			proxy.AutoWSHandler(target, cs.rec.WithRules(hc.Rules...), v.rep),
+			proxy.AutoHandler(target, cs.rec.WithRules(hc.Rules...), v.m),
 		)
 	}
 	f.handlers[key] = h
 	slog.Info("forward host ready", "mode", f.cfg.Mode, "host", host, "cassette", hc.Cassette)
 	return h
+}
+
+// cassetteState returns the shared state for a cassette file, loading it on
+// first use. Caller holds f.mu.
+func (f *Forward) cassetteState(host, path string) *cassetteState {
+	key := filepath.Clean(path)
+	if cs, ok := f.cassettes[key]; ok {
+		return cs
+	}
+	cs := &cassetteState{views: map[string]*matchView{}}
+	switch f.cfg.Mode {
+	case "record":
+		cs.rec = proxy.NewRecorder(path)
+		cs.snapshot = &cassette.Cassette{Version: cassette.CurrentVersion}
+	case "replay":
+		c, err := cassette.Load(path)
+		if err != nil {
+			// No cassette (or unreadable) in strict replay → every request will
+			// miss with a loud 599. Log once so the cause is visible.
+			slog.Warn("replay: cassette unavailable, all requests to host will miss",
+				"host", host, "cassette", path, "err", err)
+			c = &cassette.Cassette{Version: cassette.CurrentVersion}
+		}
+		cs.snapshot = c
+	default: // auto
+		var loaded *cassette.Cassette
+		cs.rec, loaded = proxy.NewAutoRecorder(path)
+		// The recorder keeps appending to its own cassette; a view built later
+		// must index a fixed snapshot, not a slice another host is growing.
+		cs.snapshot = &cassette.Cassette{
+			Version:      loaded.Version,
+			Interactions: append([]cassette.Interaction(nil), loaded.Interactions...),
+		}
+	}
+	f.cassettes[key] = cs
+	return cs
+}
+
+// view returns the match index for these ignore rules, built on first use.
+// Hosts with equal rules get the same index: the signature already folds the
+// destination host in, so sharing never lets one host serve another's entries.
+func (cs *cassetteState) view(rules []matcher.IgnoreRule) *matchView {
+	key := rulesKey(rules)
+	if v, ok := cs.views[key]; ok {
+		return v
+	}
+	v := &matchView{
+		m:   matcher.New(cs.snapshot, matcher.JSONBodyNormalizer, rules...),
+		rep: proxy.NewWSReplayer(cs.snapshot),
+	}
+	cs.views[key] = v
+	return v
+}
+
+// rulesKey identifies a rule list by everything that changes how a request is
+// matched or replayed. Order counts: rules rewrite the request one after the other.
+func rulesKey(rules []matcher.IgnoreRule) string {
+	var b strings.Builder
+	for _, r := range rules {
+		fmt.Fprintf(&b, "%s\x00%s\x00%s\x00%t\x01", r.In, r.Pattern.String(), r.ReplaceWith, r.SyncResponse)
+	}
+	return b.String()
 }
 
 // resolveHost finds the config for host: an exact match, else the "*" fallback,
